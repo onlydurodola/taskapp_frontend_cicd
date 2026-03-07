@@ -2,7 +2,7 @@ name: Frontend CI
 
 on:
   push:
-    branch: [main]
+    branches: [main]
     paths:
       - 'src/**'
       - 'public/**'
@@ -16,7 +16,7 @@ on:
       - main
 
 env: 
-NODE_VERSION: '18'
+  NODE_VERSION: '18'
 
 
 jobs:
