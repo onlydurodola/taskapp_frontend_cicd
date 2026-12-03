@@ -1,54 +1,82 @@
+# =============================================================================
+# FRONTEND CI (Continuous Integration) PIPELINE
+# =============================================================================
+# Same idea as the backend CI, but for a React/Vite (Node.js) app.
+# Every push/PR runs: lint & type-check  ->  test  ->  build the static site.
+# A frontend "build" turns our source code into plain HTML/CSS/JS files
+# (the 'dist/' folder) that a web server like Nginx can serve.
+# =============================================================================
+
 name: Frontend CI
 
+# -----------------------------------------------------------------------------
+# TRIGGERS - when to run.
+# -----------------------------------------------------------------------------
 on:
+  # Run on pushes to main, but ONLY if frontend-relevant files changed.
   push:
     branches: [main]
     paths:
-      - 'src/**'
-      - 'public/**'
-      - 'package*.json'
-      - 'tsconfig*.json'
-      - 'vite.config.ts'
-      - 'index.html'
+      - 'src/**'            # application source code
+      - 'public/**'         # static assets
+      - 'package*.json'     # matches package.json AND package-lock.json
+      - 'tsconfig*.json'    # TypeScript config files
+      - 'vite.config.ts'    # build tool config
+      - 'index.html'        # the app's entry HTML
 
+  # Always run on Pull Requests targeting main (the gatekeeper check).
   pull_request:
     branches:
       - main
 
-env: 
+# Global variable: the Node.js version, defined once and reused everywhere.
+env:
   NODE_VERSION: '18'
 
-
 jobs:
+
+  # ===========================================================================
+  # JOB 1: VALIDATE -> lint the code and check TypeScript types
+  # ===========================================================================
   validate:
     name: Lint & Type Check
     runs-on: ubuntu-latest
 
     steps:
+      # Clone the repo onto the fresh runner.
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # Install Node.js. 'cache: npm' reuses downloaded packages across runs
+      # (keyed off package-lock.json) to speed up future builds.
       - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
+      # 'npm ci' = clean install strictly from package-lock.json.
+      # Use 'ci' (not 'install') in pipelines: it's faster and reproducible.
       - name: Install dependencies
         run: npm ci
 
+      # These call scripts defined in package.json under "scripts".
       - name: Run linter
-        run: npm run lint
+        run: npm run lint        # finds style problems & likely bugs
 
       - name: Type check
-        run: npm run typecheck
+        run: npm run typecheck   # confirms TypeScript types are correct
 
+  # ===========================================================================
+  # JOB 2: TEST -> run the automated test suite
+  # ===========================================================================
   test:
     name: Run Tests
     runs-on: ubuntu-latest
-    needs: validate
+    needs: validate              # wait for 'validate' to pass first
 
     steps:
+      # Remember: this is a NEW machine, so we set everything up again.
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -64,10 +92,13 @@ jobs:
       - name: Run tests
         run: npm test
 
+  # ===========================================================================
+  # JOB 3: BUILD -> compile the production website into an artifact
+  # ===========================================================================
   build:
     name: Build Production Artifact
     runs-on: ubuntu-latest
-    needs: [validate, test] 
+    needs: [validate, test]      # only build if BOTH earlier jobs passed
 
     steps:
       - name: Checkout code
@@ -82,15 +113,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Compile the app. Frontend builds bake environment values in AT BUILD
+      # TIME (the browser can't read server secrets), so the API URL is set
+      # here as an env var that Vite reads while bundling.
       - name: Build application
         env:
           VITE_API_URL: https://api.devops-tsacademy.com/api   # Set your backend API URL
           NODE_ENV: production
-        run: npm run build
+        run: npm run build        # output goes into the 'dist/' folder
 
+      # Compress the built site into one file for easy transfer to the server.
+      # '-C dist .' means "go into dist/ and archive its contents".
       - name: Create tarball
         run: tar -czf frontend.tar.gz -C dist .
 
+      # Save the tarball as an artifact so the CD workflow can deploy it.
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

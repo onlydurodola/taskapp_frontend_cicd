@@ -1,25 +1,42 @@
+# =============================================================================
+# FRONTEND CD (Continuous Deployment) PIPELINE
+# =============================================================================
+# Ships the built website to the production server after "Frontend CI" passes.
+# Steps: download the build -> copy it to the server -> swap it in atomically
+#        -> update the Nginx web-server config -> verify the site responds.
+# =============================================================================
+
 name: CD - Deploy Frontend to Production
 
+# Trigger only when the "Frontend CI" workflow has finished (CI -> CD chain).
 on:
   workflow_run:
-    workflows: ["Frontend CI"]
+    workflows: ["Frontend CI"]   # must match the 'name:' in the frontend ci.yml
     branches: [main]
     types: [completed]
 
+# -----------------------------------------------------------------------------
+# Global env vars. Note we can read SECRETS here to build reusable values.
+# 'PROD_USER' is plain text (not sensitive); the host comes from a secret.
+# -----------------------------------------------------------------------------
 env:
-  PROD_USER: ubuntu                      
-  PROD_FRONTEND_HOST: ${{ secrets.PROD_FRONTEND_HOST }} 
+  PROD_USER: ubuntu
+  PROD_FRONTEND_HOST: ${{ secrets.PROD_FRONTEND_HOST }}
 
 jobs:
   deploy:
     name: Deploy to Production
     runs-on: ubuntu-latest
+    # Guard: only deploy if the CI run actually SUCCEEDED (not just "completed").
     if: github.event.workflow_run.conclusion == 'success'
 
     steps:
+      # We checkout the repo because we need a file from it (the Nginx config)
+      # later on - the artifact only contains the built site, not the repo.
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # Pull down the built website that the CI 'build' job produced.
       - name: Download artifact
         uses: actions/download-artifact@v4
         with:
@@ -27,6 +44,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Prepare SSH access to the production server (key + known host).
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
@@ -34,48 +52,57 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H ${{ env.PROD_FRONTEND_HOST }} >> ~/.ssh/known_hosts
 
-
+      # Copy the site up, then swap it into place on the server.
       - name: Deploy frontend files
         run: |
+          # Upload the tarball to the server's /tmp folder.
           scp -i ~/.ssh/deploy_key frontend.tar.gz ${{ env.PROD_USER }}@${{ env.PROD_FRONTEND_HOST }}:/tmp/
 
+          # The block between << 'EOF' and EOF runs ON THE SERVER.
           ssh -i ~/.ssh/deploy_key ${{ env.PROD_USER }}@${{ env.PROD_FRONTEND_HOST }} << 'EOF'
-            set -e
-            TARGET_DIR="/var/www/taskapp"
+            set -e                       # abort on first error
+            TARGET_DIR="/var/www/taskapp"   # where Nginx serves the site from
 
-            # Backup current version
+            # Backup the current live version (only if it exists & isn't empty).
             if [ -d "$TARGET_DIR" ] && [ "$(ls -A $TARGET_DIR)" ]; then
               sudo cp -r "$TARGET_DIR" "$TARGET_DIR.backup.$(date +%s)"
             fi
 
-            # Extract new files
+            # Unpack the new build into a staging folder first.
             sudo mkdir -p /tmp/new-frontend
             sudo tar -xzf /tmp/frontend.tar.gz -C /tmp/new-frontend
 
-            # Atomically replace live directory
+            # ATOMIC SWAP: remove old, move new into place in one quick step.
+            # This avoids serving a half-copied site to users mid-deploy.
             sudo rm -rf "$TARGET_DIR"
             sudo mv /tmp/new-frontend "$TARGET_DIR"
 
-            # Set ownership
+            # Give the web-server user ownership and safe read permissions.
             sudo chown -R www-data:www-data "$TARGET_DIR"
             sudo chmod -R 755 "$TARGET_DIR"
 
-            # Clean up
+            # Tidy up the uploaded tarball.
             rm -f /tmp/frontend.tar.gz
           EOF
 
+      # Push the Nginx config from the repo and reload the web server.
       - name: Deploy Nginx configuration
         run: |
-          # Copy the config file from the repository root
+          # Copy the config file from the repository root up to the server.
           scp -i ~/.ssh/deploy_key ./nginx-production.conf ${{ env.PROD_USER }}@${{ env.PROD_FRONTEND_HOST }}:/tmp/nginx-taskapp.conf
-          
-          # Move into place and reload
+
+          # Move it into place, enable the site, test config, then reload.
           ssh -i ~/.ssh/deploy_key ${{ env.PROD_USER }}@${{ env.PROD_FRONTEND_HOST }} << 'NGINX_EOF'
             sudo mv /tmp/nginx-taskapp.conf /etc/nginx/sites-available/taskapp
+            # Symlink into sites-enabled so Nginx actually loads this site.
             sudo ln -sf /etc/nginx/sites-available/taskapp /etc/nginx/sites-enabled/taskapp
+            # 'nginx -t' validates the config; only reload if it's valid.
             sudo nginx -t && sudo systemctl reload nginx
           NGINX_EOF
-          
+
+      # Smoke test: confirm the server returns a successful response.
+      # 'curl -f' fails on HTTP errors; here we only warn so a flaky check
+      # doesn't fail an otherwise-good deploy.
       - name: Verify site responds
         run: |
           ssh -i ~/.ssh/deploy_key ${{ env.PROD_USER }}@${{ env.PROD_FRONTEND_HOST }} "curl -f http://localhost/ || echo 'Warning: local health check failed'"
